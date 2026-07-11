@@ -1,1 +1,1 @@
-A simple card game inspired by a board game introduced by my friend. 
+A simple card game based on TUI, inspired by a board game introduced by my friend. 

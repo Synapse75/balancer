@@ -1,0 +1,1 @@
+A simple card game inspired by a board game introduced by my friend. 

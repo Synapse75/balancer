@@ -1,10 +1,9 @@
 import asyncio
 import random
-from enum import Enum, auto
 
 from textual.app import App, ComposeResult
 from textual.binding import Binding
-from textual.containers import Horizontal, Vertical
+from textual.containers import Horizontal
 from textual.screen import Screen
 from textual.widgets import Button, Footer, Header, Static
 
@@ -13,45 +12,63 @@ from balancer.network.client import LanClient
 from balancer.network.discovery import RoomBroadcaster, RoomScanner
 from balancer.network.protocol import Message, MessageType
 from balancer.network.server import LanServer
+from balancer.screens.game_base import GameScreenBase, Phase
 from balancer.widgets.card import CardWidget
 
 
-class Phase(Enum):
-    IDLE = auto()
-    SELECT_CARD = auto()
-    NUMBER_PICK = auto()
-    FLIP_OWN = auto()
-
-
-class GameScreen(Screen):
-    def compose(self) -> ComposeResult:
-        yield Header()
-        yield Static(id="turn")
-        yield Vertical(id="hands-area")
-        yield Static(id="action-hint")
-        yield Horizontal(id="action-buttons")
-        yield Footer()
-
+class GameScreen(GameScreenBase):
     def on_mount(self) -> None:
         pos = random.randint(0, 2)
         names = ["Alpha", "Beta"]
         names.insert(pos, "Player")
         self.game = Game(names, human_idx=pos)
-        self.phase = Phase.IDLE
-        self.target_owner = -1
-        self.target_card = -1
         self._ai_highlight = None
         self._rebuild()
 
-    def _rebuild(self) -> None:
-        self._render_turn()
-        self._render_hands()
-        self._render_actions()
-        if self._ai_highlight is None:
-            self._schedule_ai_if_needed()
+    def _get_state(self) -> dict:
+        g = self.game
+        return {
+            "players": [
+                {
+                    "name": p.name,
+                    "hand": [
+                        {"suit": c.suit.value, "number": c.number, "state": c.state.value}
+                        for c in p.hand
+                    ],
+                    "is_alive": p.is_alive,
+                }
+                for p in g.players
+            ],
+            "current_turn": g.current_turn,
+            "last_result": g.last_result,
+            "is_over": g.is_over,
+            "winner": g.winner.name if g.winner else None,
+        }
 
-    def _schedule_ai_if_needed(self) -> None:
-        if not self.game.is_over and not self.game.is_human_turn:
+    def _get_your_idx(self) -> int:
+        return self.game.human_idx
+
+    def _get_ai_highlight(self) -> tuple | None:
+        return self._ai_highlight
+
+    def _submit_guess(self, target_idx: int, card_idx: int, suit: str, number: int) -> None:
+        card = self.game.players[target_idx].hand[card_idx]
+        correct = self.game.guess(target_idx, card_idx, card.suit, number)
+        if correct:
+            self._phase = Phase.IDLE
+            self.game.next_turn()
+        else:
+            self._phase = Phase.FLIP_OWN
+        self._rebuild()
+
+    def _submit_flip(self, card_idx: int) -> None:
+        self.game.flip_card(self.game.current_turn, card_idx)
+        self._phase = Phase.IDLE
+        self.game.next_turn()
+        self._rebuild()
+
+    def _start_ai_if_needed(self) -> None:
+        if self._ai_highlight is None and not self.game.is_over and not self.game.is_human_turn:
             self.set_timer(0.5, self._do_ai_phase1)
 
     def _do_ai_phase1(self) -> None:
@@ -68,101 +85,12 @@ class GameScreen(Screen):
     def _do_ai_phase2(self) -> None:
         target_idx, card_idx, suit, number = self._ai_highlight
         self._ai_highlight = None
-        correct = self.game.exec_ai_guess(target_idx, card_idx, suit, number)
+        self.game.exec_ai_guess(target_idx, card_idx, suit, number)
         self.game.next_turn()
         self._rebuild()
 
-    def _render_turn(self) -> None:
-        turn = self.query_one("#turn", Static)
-        text = f"[bold]Turn: {self.game.current_player.name}[/]"
-        if self.game.last_result:
-            text += f"\n[dim]{self.game.last_result}[/]"
-        if self.game.is_over:
-            text = f"[bold yellow]Game Over! Winner: {self.game.winner.name}![/]"
-        turn.update(text)
-
-    def _render_hands(self) -> None:
-        area = self.query_one("#hands-area", Vertical)
-        area.remove_children()
-
-        ai_target = None
-        ai_guess_num = None
-        if self._ai_highlight:
-            ai_target = (self._ai_highlight[0], self._ai_highlight[1])
-            ai_guess_num = self._ai_highlight[3]
-
-        for i, player in enumerate(self.game.players):
-            status = " [dim]ELIMINATED[/]" if not player.is_alive else ""
-            extra = ""
-            if self._ai_highlight and i == self.game.current_turn:
-                extra = f" [bold yellow]→ #{ai_target[1] + 1} = {ai_guess_num}[/]"
-            label = Static(f"{'>> ' if i == self.game.current_turn else '   '}{player.name}{status}{extra}")
-            row = Horizontal(*[
-                CardWidget(
-                    card, j, i,
-                    always_visible=(i == self.game.human_idx),
-                    highlighted=(ai_target == (i, j)),
-                )
-                for j, card in enumerate(player.hand)
-            ], id=f"hand-{i}")
-            area.mount(Vertical(label, row))
-
-    def _render_actions(self) -> None:
-        hint = self.query_one("#action-hint", Static)
-        btn_area = self.query_one("#action-buttons", Horizontal)
-        btn_area.remove_children()
-
-        if self.game.is_over:
-            hint.update("[dim]Press [bold]Enter[/] to return to menu[/]")
-            return
-
-        if self.phase == Phase.IDLE:
-            hint.update("[dim]Click an opponent's face-down card to guess[/]")
-        elif self.phase == Phase.NUMBER_PICK:
-            hint.update("[bold yellow]Choose number:[/]")
-            for n in range(1, 13):
-                btn_area.mount(Button(str(n), id=f"num-{n}"))
-        elif self.phase == Phase.FLIP_OWN:
-            hint.update("[bold yellow]Wrong! Click one of your own face-down cards to flip[/]")
-
-    def on_button_pressed(self, event: Button.Pressed) -> None:
-        if self.game.is_over:
-            return
-        btn_id = event.button.id or ""
-        if self.phase == Phase.NUMBER_PICK and btn_id.startswith("num-"):
-            number = int(btn_id.split("-")[1])
-            card = self.game.players[self.target_owner].hand[self.target_card]
-            self.game.guess(self.target_owner, self.target_card, card.suit, number)
-            if "Correct" in (self.game.last_result or ""):
-                self.phase = Phase.IDLE
-                self.game.next_turn()
-            else:
-                self.phase = Phase.FLIP_OWN
-            self._rebuild()
-
-    def on_key(self, event) -> None:
-        if self.game.is_over and event.key == "enter":
-            self.app.switch_screen("menu")
-
-    def on_card_widget_clicked(self, event: CardWidget.Clicked) -> None:
-        if self.game.is_over:
-            return
-        if self.phase == Phase.IDLE:
-            if (event.owner_idx != self.game.current_turn
-                    and self.game.players[event.owner_idx].is_alive):
-                self.target_owner = event.owner_idx
-                self.target_card = event.card_idx
-                self.phase = Phase.NUMBER_PICK
-                self._rebuild()
-
-        elif self.phase == Phase.FLIP_OWN:
-            if event.owner_idx == self.game.current_turn:
-                target = self.game.players[event.owner_idx].hand[event.card_idx]
-                if target.is_face_down:
-                    self.game.flip_card(event.owner_idx, event.card_idx)
-                    self.phase = Phase.IDLE
-                    self.game.next_turn()
-                    self._rebuild()
+    def _on_game_over_exit(self) -> None:
+        self.app.switch_screen("menu")
 
 
 class MenuScreen(Screen):
@@ -249,13 +177,17 @@ class CreateRoomScreen(Screen):
             self._update_display()
 
     async def _do_create(self) -> None:
-        self._server = LanServer()
-        await self._server.start()
-        self._broadcaster = RoomBroadcaster(self._name, 12345)
-        asyncio.create_task(self._broadcaster.start())
-        self._client = LanClient()
-        await self._client.connect("127.0.0.1", name="Player")
-        self.app.push_screen("lobby", LobbyScreen(
+        try:
+            self._server = LanServer()
+            await self._server.start()
+            self._broadcaster = RoomBroadcaster(self._name, 12345)
+            asyncio.create_task(self._broadcaster.start())
+            self._client = LanClient()
+            await self._client.connect("127.0.0.1", name="Player")
+        except Exception as e:
+            self.query_one("#status", Static).update(f"[red]Error: {e}[/]")
+            return
+        self.app.push_screen(LobbyScreen(
             server=self._server, client=self._client, is_host=True, room_name=self._name,
             broadcaster=self._broadcaster,
         ))
@@ -315,7 +247,7 @@ class JoinRoomScreen(Screen):
         except Exception:
             self.query_one("#room-list", Static).update("[red]Connection failed![/]")
             return
-        self.app.push_screen("lobby", LobbyScreen(
+        self.app.push_screen(LobbyScreen(
             server=None, client=self._client, is_host=False, room_name=""
         ))
 
@@ -369,43 +301,57 @@ class LobbyScreen(Screen):
             self._running = False
             if self._broadcaster:
                 self._broadcaster.stop()
-            self.app.push_screen("lan_game", LanGameScreen(
+            self.app.push_screen(LanGameScreen(
                 client=self._client, server=self._server, state=msg.data
             ))
 
     def on_key(self, event) -> None:
         if event.key == "enter" and self._is_host:
-            self._client.send(Message.start_game())
+            asyncio.create_task(self._client.send(Message.start_game()))
         elif event.key == "escape":
             self._running = False
-            self._client.send(Message.leave())
+            asyncio.create_task(self._client.send(Message.leave()))
             asyncio.create_task(self._client.close())
             self.app.pop_screen()
 
 
-class LanGameScreen(Screen):
+class LanGameScreen(GameScreenBase):
     def __init__(self, client: LanClient, server: LanServer | None, state: dict) -> None:
         self._client = client
         self._server = server
         self._state = state
         self._your_idx = client.player_idx
-        self._phase = Phase.IDLE
-        self._target_owner = -1
-        self._target_card = -1
+        self._waiting = False
         super().__init__()
-
-    def compose(self) -> ComposeResult:
-        yield Header()
-        yield Static(id="turn")
-        yield Vertical(id="hands-area")
-        yield Static(id="action-hint")
-        yield Horizontal(id="action-buttons")
-        yield Footer()
 
     def on_mount(self) -> None:
         self._running = True
         self.set_interval(0.1, self._poll)
         self._rebuild()
+
+    def _get_state(self) -> dict:
+        return self._state
+
+    def _get_your_idx(self) -> int:
+        return self._your_idx
+
+    def _should_show_waiting(self) -> bool:
+        return self._waiting
+
+    def _submit_guess(self, target_idx: int, card_idx: int, suit: str, number: int) -> None:
+        asyncio.create_task(self._client.send(Message.guess(target_idx, card_idx, suit, number)))
+        self._waiting = True
+        self._rebuild()
+
+    def _submit_flip(self, card_idx: int) -> None:
+        asyncio.create_task(self._client.send(Message.flip_own(card_idx)))
+        self._waiting = True
+        self._rebuild()
+
+    def _on_game_over_exit(self) -> None:
+        self._running = False
+        asyncio.create_task(self._client.close())
+        self.app.switch_screen("menu")
 
     async def _poll(self) -> None:
         if not self._running:
@@ -417,110 +363,22 @@ class LanGameScreen(Screen):
         except (ConnectionError, EOFError):
             self._running = False
             return
-        if msg.type == MessageType.GAME_STATE:
+        if msg.type == MessageType.GUESS_RESULT:
+            if not msg.data.get("correct", False):
+                self._phase = Phase.FLIP_OWN
+            else:
+                self._phase = Phase.IDLE
+            self._waiting = False
+            self._rebuild()
+        elif msg.type == MessageType.GAME_STATE:
             self._state = msg.data
+            self._waiting = False
             self._rebuild()
         elif msg.type == MessageType.GAME_OVER:
             self._state["is_over"] = True
             self._state["winner"] = msg.data.get("winner")
             self._running = False
             self._rebuild()
-
-    def _rebuild(self) -> None:
-        s = self._state
-        turn = self.query_one("#turn", Static)
-        if s.get("is_over"):
-            turn.update(f"[bold yellow]Game Over! Winner: {s.get('winner', '?')}![/]")
-        else:
-            cp = s["players"][s["current_turn"]]
-            text = f"[bold]Turn: {cp['name']}[/]"
-            if s.get("last_result"):
-                text += f"\n[dim]{s['last_result']}[/]"
-            turn.update(text)
-
-        area = self.query_one("#hands-area", Vertical)
-        area.remove_children()
-        for i, p in enumerate(s["players"]):
-            status = " [dim]ELIMINATED[/]" if not p["is_alive"] else ""
-            label_text = f"{'>> ' if i == s['current_turn'] else '   '}{p['name']}{status}"
-            label = Static(label_text)
-            cards = "  ".join(
-                f"[bold {'red' if c['suit'] == 'R' else 'blue'} on grey35] "
-                + ("??" if c["state"] != 2 and not (i == self._your_idx and c["state"] == 1) else f"{c['number']:>2}")
-                + " [/]"
-                for c in p["hand"]
-            )
-            area.mount(Vertical(label, Static(cards)))
-
-        hint = self.query_one("#action-hint", Static)
-        btn_area = self.query_one("#action-buttons", Horizontal)
-        btn_area.remove_children()
-
-        if s.get("is_over"):
-            hint.update("[dim]Press [bold]Enter[/] to return to menu[/]")
-            return
-
-        if s["current_turn"] != self._your_idx:
-            hint.update("[dim]Waiting for your turn...[/]")
-            return
-
-        if self._phase == Phase.IDLE:
-            opponents = [i for i, p in enumerate(s["players"])
-                         if i != self._your_idx and p["is_alive"]]
-            opts = " | ".join(f"[bold]{o + 1}[/] {s['players'][o]['name']}" for o in opponents)
-            hint.update(f"[dim]Choose target: {opts}[/]")
-        elif self._phase == Phase.SELECT_CARD:
-            hint.update(f"[dim]Choose card position [bold]1-{len(s['players'][self._target_owner]['hand'])}[/][/]")
-        elif self._phase == Phase.NUMBER_PICK:
-            hint.update("[bold yellow]Choose number:[/]")
-            for n in range(1, 13):
-                btn_area.mount(Button(str(n), id=f"num-{n}"))
-        elif self._phase == Phase.FLIP_OWN:
-            hint.update("[bold yellow]Wrong! Press a number [bold]1-8[/] to flip your card[/]")
-
-    def on_button_pressed(self, event: Button.Pressed) -> None:
-        if self._state.get("is_over"):
-            return
-        btn_id = event.button.id or ""
-        if self._phase == Phase.NUMBER_PICK and btn_id.startswith("num-"):
-            number = int(btn_id.split("-")[1])
-            card = self._state["players"][self._target_owner]["hand"][self._target_card]
-            self._client.send(Message.guess(self._target_owner, self._target_card, card["suit"], number))
-            self._phase = Phase.IDLE
-            self._rebuild()
-
-    def on_key(self, event) -> None:
-        s = self._state
-        if s.get("is_over"):
-            if event.key == "enter":
-                self._running = False
-                asyncio.create_task(self._client.close())
-                self.app.switch_screen("menu")
-            return
-
-        if s["current_turn"] != self._your_idx:
-            return
-
-        if self._phase == Phase.IDLE and event.key.isdigit():
-            idx = int(event.key) - 1
-            if idx != self._your_idx and s["players"][idx]["is_alive"]:
-                self._target_owner = idx
-                self._phase = Phase.SELECT_CARD
-                self._rebuild()
-        elif self._phase == Phase.SELECT_CARD and event.key.isdigit():
-            idx = int(event.key) - 1
-            hand = s["players"][self._target_owner]["hand"]
-            if 0 <= idx < len(hand) and hand[idx]["state"] == 1:
-                self._target_card = idx
-                self._phase = Phase.NUMBER_PICK
-                self._rebuild()
-        elif self._phase == Phase.FLIP_OWN and event.key.isdigit():
-            idx = int(event.key) - 1
-            own_hand = s["players"][self._your_idx]["hand"]
-            if 0 <= idx < len(own_hand) and own_hand[idx]["state"] == 1:
-                self._client.send(Message.flip_own(idx))
-                self._phase = Phase.IDLE
-                self._rebuild()
 
 class Balancer(App):
     TITLE = "Balancer"

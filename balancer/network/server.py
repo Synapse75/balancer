@@ -59,7 +59,8 @@ class LanServer:
             d = msg.data
             correct = self.game.guess(d["target_idx"], d["card_idx"],
                                       Suit(d["suit"]), d["number"])
-            self.game.next_turn()
+            if correct:
+                self.game.next_turn()
             await self._broadcast(Message.guess_result(correct, self.game.last_result or ""))
             await self._broadcast_state()
 
